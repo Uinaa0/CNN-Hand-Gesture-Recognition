@@ -1,0 +1,40 @@
+# Python bytecode and cache
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Jupyter / notebook checkpoints
+.ipynb_checkpoints/
+
+# Model artifacts and large outputs
+*.h5
+*.pt
+*.pth
+*.onnx
+*.keras
+
+# Logs and temporary files
+*.log
+*.tmp
+*.bak
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# IDE/editor settings
+.vscode/
+.idea/
+
+# Dataset outputs (optional, keep if you want them tracked)
+dataset/
+*.png
+
+# Metrics / outputs you may not want in git
+performance_metrics.json
