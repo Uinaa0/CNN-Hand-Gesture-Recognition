@@ -1,137 +1,118 @@
 import tensorflow as tf
 from tensorflow.keras.models import Sequential
-from tensorflow.keras.layers import Conv2D, MaxPooling2D, Flatten, Dense, Dropout, BatchNormalization, GlobalAveragePooling2D
-from tensorflow.keras.preprocessing.image import ImageDataGenerator
+from tensorflow.keras.layers import Dense, Dropout, BatchNormalization
 from tensorflow.keras.callbacks import EarlyStopping, ReduceLROnPlateau
+import matplotlib
+matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import numpy as np
 import seaborn as sns
 import pandas as pd
+from sklearn.model_selection import train_test_split
 from sklearn.metrics import classification_report, confusion_matrix
 import json
+import os
 
-# Directories for dataset
-train_dir = "dataset/training_set"
-validation_dir = "dataset/test_set"
+# Create outputs directory if it does not exist
+os.makedirs("outputs", exist_ok=True)
 
-# Spatio-Temporal Data Augmentation
-data_gen = ImageDataGenerator(
-    rescale=1.0 / 255.0,
-    rotation_range=30,  # Reduced rotation
-    width_shift_range=0.2,
-    height_shift_range=0.2,
-    shear_range=0.2,
-    zoom_range=0.2,
-    horizontal_flip=True,
-    fill_mode="nearest"
-)
+# 1. Load the landmarks dataset
+dataset_path = os.path.join("outputs", "landmarks_dataset.csv")
+if not os.path.exists(dataset_path):
+    raise FileNotFoundError(f"Error: {dataset_path} not found. Please run collect_landmarks.py first!")
 
-train_data = data_gen.flow_from_directory(
-    train_dir,
-    target_size=(64, 64),
-    batch_size=32,  # Increased for faster training if supported
-    class_mode='categorical'
-)
+df = pd.read_csv(dataset_path)
 
+# Separate features (42 coordinates) and target (labels)
+X = df.iloc[:, :42].values
+y = df['label'].values
 
-validation_data = ImageDataGenerator(rescale=1.0 / 255.0).flow_from_directory(
-    validation_dir,
-    target_size=(64, 64),
-    batch_size=32,
-    class_mode='categorical',
-    shuffle=False
-)
+# Class labels mapping
+class_names = ["Fist", "Palm", "Peace", "Swing", "Thumbs Up"]
 
-# Enhanced CNN Architecture
+# 2. Split dataset into train and validation sets
+X_train, X_val, y_train, y_val = train_test_split(X, y, test_size=0.2, random_state=42, stratify=y)
+
+print(f"Loaded {len(df)} samples.")
+print(f"Training shape: {X_train.shape}, Validation shape: {X_val.shape}")
+
+# 3. Build Multi-Layer Perceptron (MLP) Model
 model = Sequential([
-    Conv2D(32, (3, 3), activation='relu', input_shape=(64, 64, 3), kernel_regularizer=tf.keras.regularizers.l2(0.001)),
+    Dense(64, activation='relu', input_shape=(42,), kernel_regularizer=tf.keras.regularizers.l2(0.001)),
     BatchNormalization(),
-    MaxPooling2D((2, 2)),
-
-    Conv2D(64, (3, 3), activation='relu', kernel_regularizer=tf.keras.regularizers.l2(0.001)),
+    Dropout(0.2),
+    
+    Dense(32, activation='relu', kernel_regularizer=tf.keras.regularizers.l2(0.001)),
     BatchNormalization(),
-    MaxPooling2D((2, 2)),
-    Dropout(0.3),
-
-    Conv2D(128, (3, 3), activation='relu', kernel_regularizer=tf.keras.regularizers.l2(0.001)),
-    BatchNormalization(),
-    MaxPooling2D((2, 2)),
-    Dropout(0.4),
-
-    Conv2D(256, (3, 3), activation='relu', kernel_regularizer=tf.keras.regularizers.l2(0.001)),
-    BatchNormalization(),
-    MaxPooling2D((2, 2)),
-    Dropout(0.5),
-
-    GlobalAveragePooling2D(),
-    Dense(512, activation='relu', kernel_regularizer=tf.keras.regularizers.l2(0.001)),
-    Dropout(0.5),
-    Dense(len(train_data.class_indices), activation='softmax')
+    Dropout(0.2),
+    
+    Dense(len(class_names), activation='softmax')
 ])
 
-# Compile the model with Adam optimizer
+# 4. Compile the model
 optimizer = tf.keras.optimizers.Adam(learning_rate=0.001)
-model.compile(optimizer=optimizer, loss='categorical_crossentropy', metrics=['accuracy'])
+model.compile(optimizer=optimizer, loss='sparse_categorical_crossentropy', metrics=['accuracy'])
 
-# Callbacks for Early Stopping and Learning Rate Reduction
+# Callbacks
 callbacks = [
-    EarlyStopping(monitor='val_loss', patience=5, restore_best_weights=True),
-    ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=3, min_lr=1e-6)
+    EarlyStopping(monitor='val_loss', patience=10, restore_best_weights=True),
+    ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=5, min_lr=1e-6)
 ]
 
-# Train the model
+# 5. Train the model
+print("Training the MLP model...")
 history = model.fit(
-    train_data,
-    validation_data=validation_data,
-    epochs=50,
+    X_train, y_train,
+    validation_data=(X_val, y_val),
+    epochs=100,
+    batch_size=32,
     callbacks=callbacks,
     verbose=1
 )
 
-# Evaluate the model
-validation_loss, validation_acc = model.evaluate(validation_data, verbose=0)
-print(f"Validation Accuracy: {validation_acc * 100:.2f}%")
+# 6. Evaluate the model
+val_loss, val_acc = model.evaluate(X_val, y_val, verbose=0)
+print(f"Validation Accuracy: {val_acc * 100:.2f}%")
 
-# Classification Report and Confusion Matrix
-Y_pred = model.predict(validation_data)
-y_pred = np.argmax(Y_pred, axis=1)
+# 7. Predictions & Metrics
+y_pred = np.argmax(model.predict(X_val), axis=1)
 
 # Generate classification report
 classification_rep = classification_report(
-    validation_data.classes, 
+    y_val, 
     y_pred, 
-    target_names=validation_data.class_indices.keys(), 
+    target_names=class_names, 
     output_dict=True
 )
 classification_df = pd.DataFrame(classification_rep).transpose()
 
-# Save classification report as an image
+# Save classification report image
 fig, ax = plt.subplots(figsize=(10, 6))
 ax.axis('tight')
 ax.axis('off')
 table = ax.table(
-    cellText=classification_df.values, 
+    cellText=classification_df.values.round(4), 
     colLabels=classification_df.columns, 
     rowLabels=classification_df.index, 
     loc='center'
 )
 plt.title('Classification Report')
-plt.savefig("classification_report.png")
-plt.show()
+plt.savefig(os.path.join("outputs", "classification_report.png"))
+plt.close()
 
-# Confusion Matrix with Normalization
-cm = confusion_matrix(validation_data.classes, y_pred)
+# Save normalized confusion matrix image
+cm = confusion_matrix(y_val, y_pred)
 plt.figure(figsize=(10, 8))
 sns.heatmap(cm / np.sum(cm, axis=1, keepdims=True), annot=True, fmt='.2%', cmap='Blues',
-            xticklabels=train_data.class_indices.keys(),
-            yticklabels=train_data.class_indices.keys())
+            xticklabels=class_names,
+            yticklabels=class_names)
 plt.title('Normalized Confusion Matrix')
 plt.xlabel('Predicted Labels')
 plt.ylabel('True Labels')
-plt.savefig("normalized_confusion_matrix.png")
-plt.show()
+plt.savefig(os.path.join("outputs", "normalized_confusion_matrix.png"))
+plt.close()
 
-# Function to plot metrics
+# Save loss and accuracy curves
 def plot_metrics(history):
     plt.figure(figsize=(12, 6))
     plt.plot(history.history['accuracy'], label='Training Accuracy')
@@ -141,8 +122,8 @@ def plot_metrics(history):
     plt.ylabel('Accuracy')
     plt.legend()
     plt.grid()
-    plt.savefig("accuracy_plot.png")
-    plt.show()
+    plt.savefig(os.path.join("outputs", "accuracy_plot.png"))
+    plt.close()
 
     plt.figure(figsize=(12, 6))
     plt.plot(history.history['loss'], label='Training Loss')
@@ -152,18 +133,20 @@ def plot_metrics(history):
     plt.ylabel('Loss')
     plt.legend()
     plt.grid()
-    plt.savefig("loss_plot.png")
-    plt.show()
+    plt.savefig(os.path.join("outputs", "loss_plot.png"))
+    plt.close()
 
-# Plot and save metrics
 plot_metrics(history)
 
-# Save model and performance metrics
-model.save("improved_gesture_model.h5")
+# Save the trained model
+model.save(os.path.join("outputs", "improved_gesture_model.h5"))
+print("Model saved to 'outputs/improved_gesture_model.h5'")
+
+# Save performance metrics as JSON
 metrics = {
     "confusion_matrix": cm.tolist(),
-    "classification_report": classification_report(validation_data.classes, y_pred, target_names=validation_data.class_indices.keys(), output_dict=True)
+    "classification_report": classification_rep
 }
-
-with open("performance_metrics.json", "w") as f:
+with open(os.path.join("outputs", "performance_metrics.json"), "w") as f:
     json.dump(metrics, f)
+print("Performance metrics saved to 'outputs/performance_metrics.json'")

@@ -35,6 +35,6 @@ Thumbs.db
 # Dataset outputs (optional, keep if you want them tracked)
 dataset/
 *.png
-
+*.csv 
 # Metrics / outputs you may not want in git
 performance_metrics.json

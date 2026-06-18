@@ -1,206 +1,213 @@
+import os
 import cv2
 import numpy as np
 import tensorflow as tf
-import threading
-import tkinter as tk
-import os
-from tkinter import Label, Button, Frame, Toplevel
-from PIL import Image, ImageTk
+import streamlit as st
+from PIL import Image
+import mediapipe as mp
+from mediapipe.tasks import python
+from mediapipe.tasks.python import vision
 
-# Load the trained model
-cnn = tf.keras.models.load_model('improved_gesture_model.h5')
+# 1. Page Configuration (Wide layout)
+st.set_page_config(
+    page_title="Hand Gesture Recognition System",
+    layout="wide",
+    initial_sidebar_state="expanded"
+)
 
-# Class names for labels
+# Download hand_landmarker.task if missing
+MODEL_PATH = "hand_landmarker.task"
+if not os.path.exists(MODEL_PATH):
+    print("Downloading hand_landmarker.task model (approx. 5.6 MB)...")
+    url = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
+    import urllib.request
+    urllib.request.urlretrieve(url, MODEL_PATH)
+
+# Cache MediaPipe detector and MLP model to prevent reloading on rerun
+@st.cache_resource
+def load_assets():
+    base_options = python.BaseOptions(model_asset_path=MODEL_PATH)
+    options = vision.HandLandmarkerOptions(
+        base_options=base_options,
+        num_hands=1,
+        min_hand_detection_confidence=0.5,
+        min_hand_presence_confidence=0.5
+    )
+    detector = vision.HandLandmarker.create_from_options(options)
+    
+    # Load model
+    model = tf.keras.models.load_model(os.path.join('outputs', 'improved_gesture_model.h5'))
+    return detector, model
+
+detector, model = load_assets()
+
+# Class names mapping
 class_names = {0: "Fist", 1: "Palm", 2: "Peace", 3: "Swing", 4: "Thumbs Up"}
 
-# Global variables
-bg = None
-running = False
-camera = None
+# Connections for skeletal rendering
+CONNECTIONS = [
+    (0, 1), (1, 2), (2, 3), (3, 4),        # Thumb
+    (0, 5), (5, 6), (6, 7), (7, 8),        # Index
+    (9, 10), (10, 11), (11, 12),           # Middle
+    (13, 14), (14, 15), (15, 16),          # Ring
+    (0, 17), (17, 18), (18, 19), (19, 20),   # Pinky
+    (5, 9), (9, 13), (13, 17)              # Knuckles
+]
 
-# Function to run the average background
-def run_avg(image, aWeight):
-    global bg
-    if bg is None:
-        bg = image.copy().astype("float")
-        return
-    cv2.accumulateWeighted(image, bg, aWeight)
+def normalize_landmarks(landmarks):
+    base_x, base_y = landmarks[0][0], landmarks[0][1]
+    temp_landmarks = []
+    for x, y in landmarks:
+        temp_landmarks.append([x - base_x, y - base_y])
+        
+    max_dist = 0.0
+    for x, y in temp_landmarks:
+        dist = np.sqrt(x**2 + y**2)
+        if dist > max_dist:
+            max_dist = dist
+            
+    if max_dist == 0:
+        max_dist = 1.0
+        
+    normalized = []
+    for x, y in temp_landmarks:
+        normalized.extend([x / max_dist, y / max_dist])
+        
+    return normalized
 
-# Function to segment the hand
-def segment(image):
-    global bg
-    diff = cv2.absdiff(bg.astype("uint8"), image)
-    _, thresholded = cv2.threshold(diff, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    cnts, _ = cv2.findContours(thresholded.copy(), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
-    if len(cnts) == 0:
-        return None
-    segmented = max(cnts, key=cv2.contourArea)
-    return (thresholded, segmented)
-
-# Function to get predicted class
-def get_predicted_class(roi):
-    roi = cv2.resize(roi, (64, 64))
-    roi = cv2.cvtColor(roi, cv2.COLOR_GRAY2RGB)
-    roi = np.expand_dims(roi, axis=0)
-    roi = roi / 255.0
-    prediction = cnn.predict(roi)
+def get_predicted_class(landmarks):
+    normalized = normalize_landmarks(landmarks)
+    input_data = np.expand_dims(normalized, axis=0)
+    prediction = model.predict(input_data, verbose=0)
     confidence = np.max(prediction)
     predicted_class = np.argmax(prediction)
     return predicted_class, confidence
 
-# Function to display an image in a new window
-def display_image(title, image_path):
-    new_window = Toplevel()
-    new_window.title(title)
-    img = Image.open(image_path)
-    img = ImageTk.PhotoImage(img)
-    label = Label(new_window, image=img)
-    label.image = img
-    label.pack()
+# Sidebar Controls
+st.sidebar.title("🎮 Dashboard Controls")
+run_webcam = st.sidebar.checkbox("🎥 Start Live Webcam", value=False)
+confidence_threshold = st.sidebar.slider("🎯 Confidence Threshold", min_value=0.5, max_value=0.95, value=0.7, step=0.05)
 
-# Real-time recognition function
-def start_recognition(label_video, label_prediction):
-    global running, camera, bg
-    running = True
-    camera = cv2.VideoCapture(0)
-    aWeight = 0.5
-    num_frames = 0
+st.title("🫱 Hand Gesture Recognition System")
 
-    while running:
-        ret, frame = camera.read()
-        if not ret:
-            break
+# Tab Layout
+tab1, tab2, tab3 = st.tabs(["🎥 Live Recognition", "📊 Performance Evaluation", "📝 System Overview"])
 
-        frame = cv2.flip(frame, 1)
-        clone = frame.copy()
-        top, right, bottom, left = 10, 350, 225, 590
-        roi = frame[top:bottom, right:left]
-        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-        gray = cv2.GaussianBlur(gray, (7, 7), 0)
+with tab1:
+    st.subheader("Real-Time Prediction Interface")
+    
+    col_video, col_info = st.columns([2, 1])
+    
+    with col_video:
+        frame_placeholder = st.empty()
+        if not run_webcam:
+            frame_placeholder.info("Click 'Start Live Webcam' in the sidebar to launch the camera feed.")
+            
+    with col_info:
+        st.markdown("### 🔍 Live Prediction")
+        pred_label_placeholder = st.empty()
+        pred_label_placeholder.markdown("### Gesture: **None**")
+        
+        st.markdown("---")
+        st.markdown("### 💡 Gesture Guide")
+        st.write("- **FIST**: Close all fingers tightly.")
+        st.write("- **PALM**: Fully extend all 5 fingers.")
+        st.write("- **PEACE**: Extend Index and Middle fingers, close the rest.")
+        st.write("- **SWING**: Move your hand side to side.")
+        st.write("- **THUMBS UP**: Make a fist and point your thumb upwards.")
 
-        if num_frames < 30:
-            run_avg(gray, aWeight)
-        else:
-            hand = segment(gray)
-            if hand is not None:
-                thresholded, segmented = hand
-                cv2.drawContours(clone, [segmented + (right, top)], -1, (0, 0, 255))
-                predicted_class, confidence = get_predicted_class(thresholded)
-                if confidence > 0.7:
-                    class_name = class_names.get(predicted_class, "Unknown")
-                    label_prediction.config(text=f"Prediction: {class_name} ({confidence:.2f})")
+    if run_webcam:
+        cap = cv2.VideoCapture(0)
+        try:
+            while run_webcam:
+                ret, frame = cap.read()
+                if not ret:
+                    st.error("Failed to grab webcam frame.")
+                    break
+                
+                frame = cv2.flip(frame, 1)
+                clone = frame.copy()
+                h, w, _ = frame.shape
+                
+                # Convert to RGB for MediaPipe Tasks
+                frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=frame_rgb)
+                result = detector.detect(mp_image)
+                
+                if result.hand_landmarks:
+                    hand_landmarks = result.hand_landmarks[0]
+                    landmarks_list = []
+                    for lm in hand_landmarks:
+                        landmarks_list.append([lm.x, lm.y])
+                        
+                    # Draw skeleton overlay
+                    points_px = []
+                    for lm in hand_landmarks:
+                        px = int(lm.x * w)
+                        py = int(lm.y * h)
+                        points_px.append((px, py))
+                        cv2.circle(clone, (px, py), 5, (0, 255, 0), -1)
+                        
+                    for start, end in CONNECTIONS:
+                        if start < len(points_px) and end < len(points_px):
+                            cv2.line(clone, points_px[start], points_px[end], (255, 0, 0), 2)
+                            
+                    # Get prediction
+                    pred_class, confidence = get_predicted_class(landmarks_list)
+                    if confidence >= confidence_threshold:
+                        class_name = class_names.get(pred_class, "Unknown")
+                        pred_label_placeholder.markdown(f"### Gesture: **{class_name.upper()}**  \nConfidence: **{confidence * 100:.1f}%**")
+                    else:
+                        pred_label_placeholder.markdown("### Gesture: **UNCERTAIN**  \nConfidence below threshold.")
                 else:
-                    label_prediction.config(text="Prediction: Uncertain")
-                cv2.imshow("Thresholded", thresholded)
+                    pred_label_placeholder.markdown("### Gesture: **NO HAND DETECTED**")
+                    
+                # Display frame
+                clone_rgb = cv2.cvtColor(clone, cv2.COLOR_BGR2RGB)
+                frame_placeholder.image(clone_rgb, channels="RGB", use_container_width=True)
+                
+        finally:
+            cap.release()
 
-        cv2.rectangle(clone, (left, top), (right, bottom), (0, 255, 0), 2)
-        img = cv2.cvtColor(clone, cv2.COLOR_BGR2RGB)
-        img = Image.fromarray(img)
-        img = ImageTk.PhotoImage(img)
-        label_video.imgtk = img
-        label_video.configure(image=img)
+with tab2:
+    st.subheader("Model Performance & Metrics")
+    
+    col1, col2 = st.columns(2)
+    with col1:
+        accuracy_path = os.path.join("outputs", "accuracy_plot.png")
+        cm_path = os.path.join("outputs", "normalized_confusion_matrix.png")
+        if os.path.exists(accuracy_path):
+            st.image(accuracy_path, caption="Model Training & Validation Accuracy", use_container_width=True)
+        if os.path.exists(cm_path):
+            st.image(cm_path, caption="Normalized Confusion Matrix", use_container_width=True)
+            
+    with col2:
+        loss_path = os.path.join("outputs", "loss_plot.png")
+        report_path = os.path.join("outputs", "classification_report.png")
+        if os.path.exists(loss_path):
+            st.image(loss_path, caption="Model Training & Validation Loss", use_container_width=True)
+        if os.path.exists(report_path):
+            st.image(report_path, caption="Classification Report Table", use_container_width=True)
 
-        num_frames += 1
-
-        if cv2.waitKey(1) & 0xFF == ord("q"):
-            break
-
-    camera.release()
-    cv2.destroyAllWindows()
-
-# Stop recognition function
-def stop_recognition():
-    global running, camera
-    running = False
-    if camera is not None:
-        camera.release()
-    cv2.destroyAllWindows()
-
-# Function to build the main GUI
-import tkinter as tk
-from tkinter import Label
-from PIL import Image, ImageTk
-
-def build_gui():
-    root = tk.Tk()
-    root.title("Hand Gesture Recognition System")
-    root.geometry("800x600")
-    root.configure(bg="#1e1e1e")
-
-    # Load the background image
-    bg_image = Image.open("C:/Users/User/Downloads/CNN Hand Gesture Recognition New/image.png")
-    bg_image = bg_image.resize((800, 600), Image.ANTIALIAS)
-    bg_photo = ImageTk.PhotoImage(bg_image)
-
-    # Create a canvas and set the background image
-    canvas = tk.Canvas(root, width=800, height=600)
-    canvas.pack(fill="both", expand=True)
-    canvas.create_image(0, 0, image=bg_photo, anchor="nw")
-
-    # Set the window to full screen and disable resizing
-    root.attributes("-fullscreen", True)  # Set the window to full screen
-    root.resizable(False, False)  # Disable resizing
-
-    Label(root, text="Hand Gesture Recognition System", font=("Helvetica", 24, "bold"), fg="white", bg="#1e1e1e").pack(pady=20)
-
-    buttons = [
-        ("Real-Time Recognition", "#4caf50", lambda: open_real_time_recognition(root)),
-        ("Confusion Matrix", "#2196f3", lambda: display_image("Confusion Matrix", "normalized_confusion_matrix.png")),
-        ("Accuracy Plot", "#ff9800", lambda: display_image("Accuracy Plot", "accuracy_plot.png")),
-        ("Loss Plot", "#9c27b0", lambda: display_image("Loss Plot", "loss_plot.png")),
-        ("Performance Metrics", "#e91e63", lambda: display_image("Performance Metrics", "classification_report.png")),
-        ("Exit", "#f44336", root.quit)
-    ]
-
-    for text, color, command in buttons:
-        btn = tk.Button(
-            root, text=text, font=("Helvetica", 16, "bold"), bg=color, fg="white", 
-            width=20, height=1, borderwidth=2, relief="ridge", command=command
-        )
-        btn.pack(pady=15, padx=20)
-
-    # Add fullscreen toggle capability
-    def toggle_fullscreen(event=None):
-        is_fullscreen = root.attributes("-fullscreen")
-        root.attributes("-fullscreen", not is_fullscreen)
-        root.bind("<F11>", toggle_fullscreen)  # Toggle fullscreen with F11 key
-
-    root.bind("<F11>", toggle_fullscreen)
-
-    root.mainloop()
-
-# Function to open real-time recognition window
-def open_real_time_recognition(parent):
-    parent.withdraw()
-    recognition_window = Toplevel()
-    recognition_window.title("Real-Time Recognition")
-    recognition_window.geometry("1000x800")
-    recognition_window.configure(bg="#1e1e1e")
-
-    # Set the recognition window to fullscreen
-    recognition_window.attributes("-fullscreen", True)  # Set the window to full screen
-    recognition_window.resizable(False, False)  # Disable resizing
-
-    frame_video = Frame(recognition_window, bg="#ffffff", bd=2, relief="groove")
-    frame_video.place(x=20, y=20, width=480, height=360)
-    label_video = Label(frame_video, bg="#000000")
-    label_video.pack(fill="both", expand=True)
-
-    label_prediction = Label(recognition_window, text="Prediction: None", font=("Helvetica", 16), fg="white", bg="#1e1e1e")
-    label_prediction.place(x=20, y=400)
-
-    btn_start = Button(recognition_window, text="Start Recognition", font=("Helvetica", 14, "bold"), bg="#4caf50", fg="white",
-                       command=lambda: threading.Thread(target=start_recognition, args=(label_video, label_prediction)).start())
-    btn_start.place(x=520, y=450, width=400, height=50)
-
-    btn_stop = Button(recognition_window, text="Stop Recognition", font=("Helvetica", 14, "bold"), bg="#f44336", fg="white",
-                      command=stop_recognition)
-    btn_stop.place(x=520, y=520, width=400, height=50)
-
-    btn_back = Button(recognition_window, text="Back to Home", font=("Helvetica", 14, "bold"), bg="#9e9e9e", fg="white",
-                      command=lambda: [recognition_window.destroy(), parent.deiconify()])
-    btn_back.place(x=520, y=590, width=400, height=50)
-
-if __name__ == "__main__":
-    build_gui()
+with tab3:
+    st.subheader("System Overview & Landmark Mapping")
+    st.markdown("""
+    ### 🧠 How It Works: MediaPipe + MLP Pipeline
+    
+    Unlike legacy pixel-based CNN models that require background subtraction and calibration:
+    
+    1. **Hand Tracking (MediaPipe)**:
+       The webcam stream frame is passed to **Google MediaPipe Hands**. It locates the hand and extracts **21 key landmarks** (represented by 3D coordinates `x, y, z`).
+    
+    2. **Landmark Normalization**:
+       To make the model invariant to camera distance and hand sizes, the coordinates are:
+       - **Translated**: Subtracting the wrist coordinates `(x0, y0)` from all other points to center the hand at `(0, 0)`.
+       - **Scaled**: Dividing all coordinates by the maximum Euclidean distance from the wrist, scaling features to `[-1.0, 1.0]`.
+       - **Flattened**: Converted into a 1D vector of **42 features** (21 landmarks × 2 dimensions).
+    
+    3. **Multi-Layer Perceptron (MLP)**:
+       A lightweight feedforward neural network receives the 42-feature vector and outputs class probabilities for:
+       - **Fist**, **Palm**, **Peace**, **Swing**, and **Thumbs Up**.
+    
+    This architecture achieves near-zero inference latency and works robustly under any illumination and background clutter!
+    """)
